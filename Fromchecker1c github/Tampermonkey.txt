@@ -1,0 +1,1672 @@
+// ==UserScript==
+// @name         Проверка формы + 1С + PDF
+// @namespace    local.form.1c.checker
+// @version      9.1
+// @connect      Connection IP address
+// @description  Проверяет форму сертификата, сверяет данные с 1С и проверяет названия PDF-документов
+// @match        *://*/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM.xmlHttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
+// @connect      *
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    const API_1C = 'Connection IP address';
+    const CHECK_INTERVAL = 1300;
+
+    const REQUIRE_EXPORTED_KEY = true;
+    const SHOW_FOUND_FIELDS = true;
+    const BLOCK_SUBMIT_IF_ERRORS = false;
+    const REQUIRE_FULL_FIO_IN_FILE = false;
+    const FIO_STORAGE_KEY = 'form_checker_doc_fio';
+
+    let isChecking = false;
+    let latestHasErrors = false;
+
+    const oneCState = {
+        searchKey: '',
+        loading: false,
+        response: null,
+        error: null
+    };
+
+    const STYLE = `
+        #data-checker-panel {
+            position: fixed;
+            right: 15px;
+            bottom: 15px;
+            width: 500px;
+            max-height: 72vh;
+            overflow: auto;
+            background: white;
+            color: #111;
+            z-index: 999999;
+            border-radius: 14px;
+            box-shadow: 0 6px 24px rgba(0,0,0,.25);
+            font-family: Arial, sans-serif;
+            font-size: 13px;
+            padding: 12px;
+            border: 1px solid #ddd;
+            line-height: 1.35;
+        }
+
+        #data-checker-panel .title {
+            font-weight: bold;
+            margin-bottom: 8px;
+            font-size: 15px;
+        }
+
+        #data-checker-panel .ok {
+            color: #2e7d32;
+            font-weight: bold;
+            margin-bottom: 5px;
+        }
+
+        #data-checker-panel .bad {
+            color: #c62828;
+            margin-bottom: 5px;
+        }
+
+        #data-checker-panel .warn {
+            color: #ef6c00;
+            margin-bottom: 5px;
+        }
+
+        #data-checker-panel .info {
+            color: #555;
+            margin-bottom: 3px;
+            font-size: 12px;
+        }
+
+        .fc-ok {
+            border: 2px solid #43a047 !important;
+            background: #f1fff3 !important;
+        }
+
+        .fc-error {
+            border: 2px solid #e53935 !important;
+            background: #fff1f1 !important;
+        }
+
+        .fc-1c-error {
+            border: 2px solid #d50000 !important;
+            background: #fff0f0 !important;
+        }
+    `;
+
+    addStyle(STYLE);
+
+    const rules = [
+        { key: 'surname', title: 'Фамилия', required: true, patterns: [/^фамилия$/i, /^фамилия\s/i], validate: validateRussianName },
+        { key: 'name', title: 'Имя', required: true, patterns: [/^имя$/i, /^имя\s/i], validate: validateRussianName },
+        { key: 'patronymic', title: 'Отчество', required: false, patterns: [/^отчество$/i, /^отчество\s/i], validate: validateRussianNameOptional },
+        { key: 'passport_series', title: 'Серия паспорта', required: true, patterns: [/^серия$/i, /^серия\s/i, /серия паспорта/i], validate: validatePassportSeries },
+        { key: 'passport_number', title: 'Номер паспорта', required: true, patterns: [/^номер$/i, /^номер\s/i, /номер паспорта/i], validate: validatePassportNumber },
+        { key: 'passport_date', title: 'Когда выдан', required: true, patterns: [/когда выдан/i, /дата выдачи/i], validate: value => validateDate(value, 'past') },
+        { key: 'department_code', title: 'Код подразделения', required: true, patterns: [/код подразделения/i], validate: validateDepartmentCode },
+        { key: 'birth_place', title: 'Место рождения', required: true, patterns: [/место рождения/i], validate: validateBirthPlace },
+        { key: 'birth_date', title: 'Дата рождения', required: true, patterns: [/дата рождения/i], validate: value => validateDate(value, 'birth') },
+        { key: 'email', title: 'Email', required: true, patterns: [/^email$/i, /^e-mail$/i, /электронная почта/i, /емайл/i], validate: validateEmail },
+        { key: 'inn', title: 'ИНН', required: true, patterns: [/^инн$/i, /^инн\s/i], validate: validateInn12 },
+        { key: 'snils', title: 'СНИЛС', required: true, patterns: [/^снилс$/i, /^снилс\s/i], validate: validateSnils },
+        { key: 'region', title: 'Регион организации', required: true, patterns: [/регион организации/i], validate: validateRussianText },
+        { key: 'city', title: 'Город организации', required: true, patterns: [/город или населенный пункт организации/i, /город или населённый пункт организации/i], validate: validateCity },
+        { key: 'position', title: 'Должность', required: true, patterns: [/ваша должность/i, /^должность$/i, /^должность\s/i], validate: validateRussianText },
+        { key: 'division1', title: 'Подразделение 1-го уровня', required: true, patterns: [/подразделение 1-го уровня/i, /подразделение 1 уровня/i], validate: validateRussianText },
+        { key: 'division2', title: 'Подразделение 2-го уровня', required: false, patterns: [/подразделение 2-го уровня/i, /подразделение 2 уровня/i], validate: validateRussianTextOptional },
+        { key: 'identity_doc', title: 'Документ, удостоверяющий личность', required: true, patterns: [/документ удостоверяющий личность/i, /документ, удостоверяющий личность/i], validate: validateNotPlaceholder },
+        { key: 'powers', title: 'Полномочия', required: true, patterns: [/выберите полномочия/i, /полномочия/i], validate: validateNotPlaceholder },
+        { key: 'ep_class', title: 'Класс средств ЭП', required: true, patterns: [/класс средств эп/i], validate: validateNotPlaceholder },
+        { key: 'crypto', title: 'Криптопровайдер', required: true, patterns: [/криптопровайдер/i, /csp/i], validate: validateNotPlaceholder }
+    ];
+
+    const pdfBlocks = [
+        {
+            label: 'Документ, подтверждающий полномочия',
+            type: 'power',
+            correct: 'Выписка из приказа Фамилия.pdf'
+        },
+        {
+            label: 'Заявление на сертификат',
+            type: 'cert',
+            correct: 'Заявление на сертификат Фамилия.pdf'
+        }
+    ];
+
+    async function runCheck() {
+        if (isChecking) return;
+
+        isChecking = true;
+
+        try {
+            const errors = [];
+            const warnings = [];
+            const okMessages = [];
+            const info = [];
+            const fields = {};
+
+            clearMarks();
+
+            checkVisibleFields(errors, info, fields);
+            rememberFioFromFields(fields, info);
+            checkGender(errors, info);
+            checkExportedKey(errors, warnings, info);
+            checkDocumentNameField(errors, okMessages, info);
+            checkDocumentNumberField(errors, okMessages, info);
+            checkPdfBlocks(errors, warnings, okMessages, info);
+
+            await check1C(fields, errors, warnings, okMessages, info);
+
+            latestHasErrors = errors.length > 0;
+            renderPanel(errors, warnings, okMessages, info);
+        } catch (e) {
+            renderPanel(['Ошибка работы скрипта: ' + String(e)], [], [], []);
+        } finally {
+            isChecking = false;
+        }
+    }
+
+    function checkVisibleFields(errors, info, fields) {
+        const selector = 'input:not([type="hidden"]), textarea, select, [role="combobox"], [contenteditable="true"]';
+        const elements = Array.from(document.querySelectorAll(selector));
+
+        for (const el of elements) {
+            if (!isVisible(el)) continue;
+            if (el.closest('#data-checker-panel')) continue;
+
+            const type = String(el.type || '').toLowerCase();
+
+            if (['button', 'submit', 'reset', 'password', 'file', 'checkbox', 'radio'].includes(type)) {
+                continue;
+            }
+
+            const candidates = getLabelCandidates(el);
+
+            if (isDocumentAttachmentField(candidates)) continue;
+
+            const matched = findRuleByCandidates(candidates);
+
+            if (!matched) continue;
+
+            const rule = matched.rule;
+            const value = getFieldValue(el);
+
+            fields[rule.key] = {
+                title: rule.title,
+                value: value,
+                el: el
+            };
+
+            if (!rule.required && isEmptyValue(value)) {
+                continue;
+            }
+
+            const error = rule.validate(value);
+            info.push(`${rule.title}: ${value || 'пусто'}`);
+
+            if (error) {
+                markElement(el, 'error');
+                errors.push(`${rule.title}: ${error}. Значение: «${value || 'пусто'}»`);
+            } else {
+                markElement(el, 'ok');
+            }
+        }
+    }
+
+    async function check1C(fields, errors, warnings, okMessages, info) {
+        const innField = fields.inn;
+        const surnameField = fields.surname;
+        const nameField = fields.name;
+        const patronymicField = fields.patronymic;
+
+        let url = '';
+        let searchKey = '';
+
+        if (innField && onlyDigits(innField.value).length === 12) {
+            const inn = onlyDigits(innField.value);
+            url = `${API_1C}/find-employee?inn=${encodeURIComponent(inn)}`;
+            searchKey = `inn:${inn}`;
+        } else if (surnameField && nameField && surnameField.value && nameField.value) {
+            const surname = surnameField.value.trim();
+            const name = nameField.value.trim();
+            const patronymic = patronymicField ? patronymicField.value.trim() : '';
+
+            url =
+                `${API_1C}/find-employee?` +
+                `surname=${encodeURIComponent(surname)}` +
+                `&name=${encodeURIComponent(name)}` +
+                `&patronymic=${encodeURIComponent(patronymic)}`;
+
+            searchKey = `fio:${surname}|${name}|${patronymic}`;
+        } else {
+            warnings.push('1С: для сверки нужно заполнить ИНН или ФИО.');
+            return;
+        }
+
+        if (oneCState.searchKey !== searchKey) {
+            oneCState.searchKey = searchKey;
+            oneCState.loading = true;
+            oneCState.response = null;
+            oneCState.error = null;
+
+            try {
+                oneCState.response = await getJson(url);
+            } catch (e) {
+                oneCState.error = String(e);
+            } finally {
+                oneCState.loading = false;
+            }
+        }
+
+        if (oneCState.loading) {
+            warnings.push('1С: идёт проверка данных...');
+            return;
+        }
+
+        if (oneCState.error) {
+            warnings.push(
+                '1С: не удалось получить данные. Проверь, что Python-сервер запущен. Ошибка: ' +
+                oneCState.error
+            );
+            return;
+        }
+
+        const response = oneCState.response;
+
+        if (!response) {
+            warnings.push('1С: нет ответа от сервера.');
+            return;
+        }
+
+        if (!response.ok) {
+            errors.push('1С: ошибка ответа сервера — ' + (response.error || 'неизвестная ошибка'));
+            return;
+        }
+
+        if (!response.found) {
+            errors.push('1С: сотрудник не найден. Проверь ФИО или ИНН.');
+            return;
+        }
+
+        const data = response.data || {};
+
+        info.push(`1С: найдено в ${response.source || '1С'}`);
+
+        compareTextIfExists('Фамилия', fields.surname, data['Фамилия'], errors, okMessages);
+        compareTextIfExists('Имя', fields.name, data['Имя'], errors, okMessages);
+        compareTextIfExists('Отчество', fields.patronymic, data['Отчество'], errors, okMessages);
+
+        compareDigitsIfExists('ИНН', fields.inn, data['ИНН'], errors, okMessages);
+        compareDigitsIfExists('СНИЛС', fields.snils, data['СНИЛС'], errors, okMessages);
+
+        compareDigitsIfExists('Серия паспорта', fields.passport_series, data['ПаспортСерия'], errors, okMessages);
+        compareDigitsIfExists('Номер паспорта', fields.passport_number, data['ПаспортНомер'], errors, okMessages);
+        compareDateIfExists('Когда выдан', fields.passport_date, data['ПаспортДата'], errors, okMessages);
+        compareDigitsIfExists('Код подразделения', fields.department_code, data['ПаспортКод'], errors, okMessages);
+
+        compareDateIfExists('Дата рождения', fields.birth_date, data['ДатаРождения'], errors, okMessages);
+        compareTextIfExists('Место рождения', fields.birth_place, data['МестоРождения'], errors, okMessages);
+
+        compareTextIfExists('Email', fields.email, data['Email'], errors, okMessages);
+        compareTextIfExists('Должность', fields.position, data['Должность'], errors, okMessages);
+        compareTextIfExists('Подразделение 1-го уровня', fields.division1, data['Подразделение'], errors, okMessages);
+
+        if (data['ФИО']) info.push(`1С ФИО: ${data['ФИО']}`);
+        if (data['ИНН'] && !fields.inn) info.push(`1С ИНН: ${data['ИНН']}`);
+        if (data['СНИЛС'] && !fields.snils) info.push(`1С СНИЛС: ${data['СНИЛС']}`);
+        if (data['Должность'] && !fields.position) info.push(`1С должность: ${data['Должность']}`);
+        if (data['Подразделение'] && !fields.division1) info.push(`1С подразделение: ${data['Подразделение']}`);
+    }
+
+    function getJson(url) {
+        return new Promise((resolve, reject) => {
+            const localhostUrl = url.replace('127.0.0.1', 'localhost');
+
+            fetch(url, {
+                method: 'GET',
+                cache: 'no-store',
+                headers: { 'Accept': 'application/json' }
+            })
+                .then(response => {
+                    if (!response.ok) throw new Error('fetch HTTP ' + response.status);
+                    return response.json();
+                })
+                .then(data => resolve(data))
+                .catch(fetchError => {
+                    if (typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function') {
+                        GM.xmlHttpRequest({
+                            method: 'GET',
+                            url: url,
+                            timeout: 20000,
+                            headers: { 'Accept': 'application/json' },
+                            onload: function (response) {
+                                try {
+                                    if (response.status < 200 || response.status >= 300) {
+                                        reject('GM HTTP ' + response.status + ': ' + response.responseText);
+                                        return;
+                                    }
+
+                                    resolve(JSON.parse(response.responseText));
+                                } catch (e) {
+                                    reject('GM JSON ошибка: ' + response.responseText);
+                                }
+                            },
+                            onerror: function (error) {
+                                tryFetchLocalhost(localhostUrl, resolve, reject, fetchError, error);
+                            },
+                            ontimeout: function () {
+                                reject('Таймаут запроса к Python-серверу');
+                            }
+                        });
+
+                        return;
+                    }
+
+                    if (typeof GM_xmlhttpRequest === 'function') {
+                        GM_xmlhttpRequest({
+                            method: 'GET',
+                            url: url,
+                            timeout: 20000,
+                            headers: { 'Accept': 'application/json' },
+                            onload: function (response) {
+                                try {
+                                    if (response.status < 200 || response.status >= 300) {
+                                        reject('GM_xmlhttpRequest HTTP ' + response.status + ': ' + response.responseText);
+                                        return;
+                                    }
+
+                                    resolve(JSON.parse(response.responseText));
+                                } catch (e) {
+                                    reject('GM_xmlhttpRequest JSON ошибка: ' + response.responseText);
+                                }
+                            },
+                            onerror: function (error) {
+                                tryFetchLocalhost(localhostUrl, resolve, reject, fetchError, error);
+                            },
+                            ontimeout: function () {
+                                reject('Таймаут запроса к Python-серверу');
+                            }
+                        });
+
+                        return;
+                    }
+
+                    tryFetchLocalhost(localhostUrl, resolve, reject, fetchError, null);
+                });
+        });
+    }
+
+    function tryFetchLocalhost(url, resolve, reject, firstError, secondError) {
+        fetch(url, {
+            method: 'GET',
+            cache: 'no-store',
+            headers: { 'Accept': 'application/json' }
+        })
+            .then(response => {
+                if (!response.ok) throw new Error('localhost HTTP ' + response.status);
+                return response.json();
+            })
+            .then(data => resolve(data))
+            .catch(localhostError => {
+                reject(
+                    'Не удалось обратиться к Python-серверу. ' +
+                    'Проверь, что открывается http://127.0.0.1:8765/health. ' +
+                    'fetch: ' + String(firstError) +
+                    '; GM: ' + String(secondError) +
+                    '; localhost: ' + String(localhostError)
+                );
+            });
+    }
+
+    function compareTextIfExists(title, field, expected, errors, okMessages) {
+        if (!field || !expected) return;
+
+        const current = normalizeCompare(field.value);
+        const need = normalizeCompare(expected);
+
+        if (!current || !need) return;
+
+        if (current !== need) {
+            markElement(field.el, '1c-error');
+            errors.push(`${title}: не совпадает с 1С. В форме: «${field.value}», в 1С: «${expected}».`);
+        } else {
+            okMessages.push(`${title}: совпадает с 1С`);
+        }
+    }
+
+    function compareDigitsIfExists(title, field, expected, errors, okMessages) {
+        if (!field || !expected) return;
+
+        const current = onlyDigits(field.value);
+        const need = onlyDigits(expected);
+
+        if (!current || !need) return;
+
+        if (current !== need) {
+            markElement(field.el, '1c-error');
+            errors.push(`${title}: не совпадает с 1С. В форме: «${field.value}», в 1С: «${expected}».`);
+        } else {
+            okMessages.push(`${title}: совпадает с 1С`);
+        }
+    }
+
+    function compareDateIfExists(title, field, expected, errors, okMessages) {
+        if (!field || !expected) return;
+
+        const currentDate = normalizeDateForCompare(field.value);
+        const needDate = normalizeDateForCompare(expected);
+
+        if (!currentDate || !needDate) return;
+
+        if (currentDate !== needDate) {
+            markElement(field.el, '1c-error');
+            errors.push(`${title}: не совпадает с 1С. В форме: «${field.value}», в 1С: «${expected}».`);
+        } else {
+            okMessages.push(`${title}: совпадает с 1С`);
+        }
+    }
+
+    function getFieldValue(el) {
+        const tag = el.tagName.toLowerCase();
+
+        if (tag === 'select') {
+            const option = el.options[el.selectedIndex];
+            return option ? option.textContent.trim() : '';
+        }
+
+        if (el.getAttribute('role') === 'combobox') {
+            return (el.innerText || el.textContent || '').trim();
+        }
+
+        if (el.isContentEditable) {
+            return (el.innerText || el.textContent || '').trim();
+        }
+
+        return String(el.value || '').trim();
+    }
+
+    function getLabelCandidates(input) {
+        const result = [];
+
+        if (input.id) {
+            const label = document.querySelector(`label[for="${escapeCss(input.id)}"]`);
+            if (label && isVisible(label)) result.push(cleanLabel(label.innerText || label.textContent || ''));
+        }
+
+        const parentLabel = input.closest('label');
+        if (parentLabel && isVisible(parentLabel)) result.push(cleanLabel(parentLabel.innerText || parentLabel.textContent || ''));
+
+        ['aria-label', 'placeholder', 'name', 'id'].forEach(attr => {
+            const value = input.getAttribute(attr);
+            if (value) result.push(cleanLabel(value));
+        });
+
+        let current = input;
+
+        for (let level = 0; level < 7; level++) {
+            if (!current || !current.parentElement) break;
+
+            const previousTexts = getPreviousVisibleTexts(current, 7);
+            result.push(...previousTexts);
+
+            const parent = current.parentElement;
+
+            const own = getOwnText(parent);
+            if (own) result.push(cleanLabel(own));
+
+            const labelsInside = Array.from(parent.querySelectorAll('label, span, div, p'))
+                .filter(el => {
+                    if (!isVisible(el)) return false;
+                    if (el.contains(input)) return false;
+
+                    const position = el.compareDocumentPosition(input);
+                    return Boolean(position & Node.DOCUMENT_POSITION_FOLLOWING);
+                })
+                .map(el => cleanLabel(el.innerText || el.textContent || ''))
+                .filter(text => text && text.length <= 140);
+
+            result.push(...labelsInside.reverse());
+
+            current = parent;
+        }
+
+        return unique(result)
+            .map(cleanLabel)
+            .filter(Boolean)
+            .filter(text => text.length <= 180);
+    }
+
+    function getPreviousVisibleTexts(element, maxCount) {
+        const result = [];
+        let prev = element.previousElementSibling;
+        let count = 0;
+
+        while (prev && count < maxCount) {
+            if (isVisible(prev)) {
+                const text = cleanLabel(prev.innerText || prev.textContent || '');
+                if (text && text.length <= 140) result.push(text);
+            }
+
+            prev = prev.previousElementSibling;
+            count++;
+        }
+
+        return result;
+    }
+
+    function findRuleByCandidates(candidates) {
+        for (const candidate of candidates) {
+            const normalized = normalize(candidate);
+
+            for (const rule of rules) {
+                if (rule.patterns.some(pattern => pattern.test(normalized))) {
+                    return { rule, label: candidate };
+                }
+            }
+        }
+
+        return null;
+    }
+
+    function checkGender(errors, info) {
+        const text = getPageText();
+
+        if (!/пол\*/i.test(text) && !/\bпол\b/i.test(text)) return;
+
+        const male = findButtonLikeByText('Мужской');
+        const female = findButtonLikeByText('Женский');
+
+        if (!male && !female) return;
+
+        const selected = [male, female].filter(Boolean).find(isSelectedOption);
+
+        if (!selected) {
+            errors.push('Пол: не выбран. Нужно выбрать «Мужской» или «Женский».');
+            return;
+        }
+
+        const value = cleanLabel(selected.innerText || selected.textContent || '');
+        info.push(`Пол: ${value}`);
+    }
+
+    function checkExportedKey(errors, warnings, info) {
+        const pageText = getPageText();
+
+        if (!pageText.toLowerCase().includes('экспортируемый закрытый ключ')) return;
+
+        const status = detectExportedKeyStatus();
+
+        if (status === null) {
+            warnings.push('Экспортируемый закрытый ключ: не удалось определить, включён переключатель или нет.');
+            return;
+        }
+
+        info.push(`Экспортируемый закрытый ключ: ${status ? 'включён' : 'выключен'}`);
+
+        if (REQUIRE_EXPORTED_KEY && !status) {
+            errors.push('Экспортируемый закрытый ключ: переключатель выключен. Нужно включить.');
+        }
+    }
+
+    function detectExportedKeyStatus() {
+        const labels = Array.from(document.querySelectorAll('body *'))
+            .filter(el => {
+                if (!isVisible(el)) return false;
+                if (el.closest('#data-checker-panel')) return false;
+
+                const text = cleanLabel(el.innerText || el.textContent || '');
+                return text.toLowerCase().includes('экспортируемый закрытый ключ') && text.length < 160;
+            });
+
+        for (const label of labels) {
+            let current = label;
+
+            for (let i = 0; i < 8; i++) {
+                if (!current) break;
+
+                const status = findSwitchStatusInside(current);
+                if (status !== null) return status;
+
+                current = current.parentElement;
+            }
+        }
+
+        const controls = Array.from(document.querySelectorAll('input[type="checkbox"], [role="switch"]')).filter(isVisible);
+
+        for (const control of controls) {
+            const nearby = getNearbyText(control).toLowerCase();
+
+            if (nearby.includes('экспортируемый закрытый ключ')) {
+                return isSwitchOn(control);
+            }
+        }
+
+        return null;
+    }
+
+    function findSwitchStatusInside(container) {
+        const controls = Array.from(container.querySelectorAll('input[type="checkbox"], [role="switch"], button, div, span')).filter(isVisible);
+
+        for (const control of controls) {
+            const status = isSwitchOn(control);
+            if (status !== null) return status;
+        }
+
+        return null;
+    }
+
+    function isSwitchOn(el) {
+        if (!el) return null;
+
+        const tag = el.tagName.toLowerCase();
+        const type = String(el.type || '').toLowerCase();
+
+        if (tag === 'input' && type === 'checkbox') return Boolean(el.checked);
+
+        const ariaChecked = el.getAttribute('aria-checked');
+
+        if (ariaChecked === 'true') return true;
+        if (ariaChecked === 'false') return false;
+
+        const className = String(el.className || '').toLowerCase();
+
+        if (
+            className.includes('checked') ||
+            className.includes('active') ||
+            className.includes('on') ||
+            className.includes('enabled')
+        ) {
+            return true;
+        }
+
+        const rect = el.getBoundingClientRect();
+
+        if (rect.width >= 25 && rect.width <= 100 && rect.height >= 12 && rect.height <= 50) {
+            const style = window.getComputedStyle(el);
+            const bg = style.backgroundColor || '';
+            const border = style.borderColor || '';
+
+            if (looksBlue(bg) || looksBlue(border)) return true;
+            if (looksGray(bg) || looksGray(border)) return false;
+        }
+
+        return null;
+    }
+
+    function checkDocumentNameField(errors, okMessages, info) {
+        const field = findFieldByLabel(/название документа/i);
+
+        if (!field) return;
+
+        const value = getFieldValue(field);
+        const normalized = normalizeDocumentText(value);
+        const nearestContext = normalizeDocumentText(getNearestDialogText(field));
+        const pageContext = normalizeDocumentText(getPageText());
+        const context = nearestContext || pageContext;
+
+        info.push(`Название документа: ${value || 'пусто'}`);
+
+        if (!value) {
+            markElement(field, 'error');
+            errors.push('Название документа: поле не заполнено.');
+            return;
+        }
+
+        const valueLooksLikePower = normalized.includes('выпис') || normalized.includes('приказ');
+        const valueLooksLikeStatement =
+            normalized.includes('заявление') ||
+            normalized.includes('сертификат') ||
+            normalized.includes('сертефикат');
+
+        const contextIsPowerDocument =
+            context.includes('полномочия') ||
+            context.includes('документ дающий полномочия') ||
+            context.includes('подтверждающий полномочия') ||
+            context.includes('получать сертификат');
+
+        const contextIsCertificateStatement = context.includes('заявление на сертификат');
+        const isCertificateStatement = contextIsCertificateStatement || (!contextIsPowerDocument && valueLooksLikeStatement);
+        const isPowerDocument = contextIsPowerDocument || (!contextIsCertificateStatement && valueLooksLikePower);
+
+        if (isCertificateStatement) {
+            if (normalized.includes('сертефикат')) {
+                markElement(field, 'error');
+                errors.push('Название документа: ошибка «сертефикат». Нужно: «сертификат».');
+                return;
+            }
+
+            if (normalized !== 'заявление на сертификат') {
+                markElement(field, 'error');
+                errors.push(`Название документа: должно быть строго «Заявление на сертификат», сейчас: «${value}».`);
+                return;
+            }
+
+            markElement(field, 'ok');
+            okMessages.push('Название документа: «Заявление на сертификат» написано правильно.');
+            return;
+        }
+
+        if (isPowerDocument) {
+            if (detectPowerTitleMistake(normalized)) {
+                markElement(field, 'error');
+                errors.push(`Название документа: ошибка «${value}». Нужно строго: «Выписка из приказа».`);
+                return;
+            }
+
+            if (normalized !== 'выписка из приказа') {
+                markElement(field, 'error');
+                errors.push(`Название документа: должно быть строго «Выписка из приказа», сейчас: «${value}».`);
+                return;
+            }
+
+            markElement(field, 'ok');
+            okMessages.push('Название документа: «Выписка из приказа» написано правильно.');
+            return;
+        }
+
+        if (detectPowerTitleMistake(normalized)) {
+            markElement(field, 'error');
+            errors.push(`Название документа: возможно ошибка. Правильно: «Выписка из приказа». Сейчас: «${value}».`);
+            return;
+        }
+
+        markElement(field, 'ok');
+    }
+
+    function checkDocumentNumberField(errors, okMessages, info) {
+        const field = findFieldByLabel(/номер документа/i);
+
+        if (!field) return;
+
+        const value = getFieldValue(field);
+
+        info.push(`Номер документа: ${value || 'пусто'}`);
+
+        if (!value) {
+            markElement(field, 'error');
+            errors.push('Номер документа: поле не заполнено.');
+            return;
+        }
+
+        markElement(field, 'ok');
+        okMessages.push('Номер документа заполнен.');
+    }
+
+    function checkPdfBlocks(errors, warnings, okMessages, info) {
+        const pageText = getPageText();
+        const checkedFiles = new Set();
+        const fio = getSavedFio();
+
+        for (const block of pdfBlocks) {
+            if (!pageText.toLowerCase().includes(block.label.toLowerCase())) continue;
+
+            const fileName = findPdfNameNearText(block.label);
+
+            if (!fileName) {
+                warnings.push(`В блоке «${block.label}» не найдено название PDF-файла.`);
+                continue;
+            }
+
+            info.push(`${block.label}: ${fileName}`);
+            checkedFiles.add(normalizeDocumentText(fileName));
+            checkPdfName(block, fileName, fio, errors, warnings, okMessages);
+        }
+
+        for (const fileName of extractPdfNamesFromPage()) {
+            const normalized = normalizeDocumentText(fileName);
+
+            if (checkedFiles.has(normalized)) continue;
+
+            if (isPowerPdfName(normalized)) {
+                info.push(`PDF полномочий: ${fileName}`);
+                checkedFiles.add(normalized);
+                checkPowerPdfName(fileName, fio, errors, warnings, okMessages);
+                continue;
+            }
+
+            if (isStatementPdfName(normalized)) {
+                info.push(`PDF заявления: ${fileName}`);
+                checkedFiles.add(normalized);
+                checkStatementPdfName(fileName, fio, errors, warnings, okMessages);
+            }
+        }
+    }
+
+    function findPdfNameNearText(labelText) {
+        const elements = Array.from(document.querySelectorAll('body *'))
+            .filter(el => {
+                if (!isVisible(el)) return false;
+                if (el.closest('#data-checker-panel')) return false;
+
+                const text = cleanLabel(el.innerText || el.textContent || '');
+                return text.toLowerCase().includes(labelText.toLowerCase()) && text.length < 800;
+            });
+
+        for (const el of elements) {
+            let current = el;
+
+            for (let i = 0; i < 8; i++) {
+                if (!current) break;
+
+                const text = current.innerText || current.textContent || '';
+
+                if (text.toLowerCase().includes('.pdf')) {
+                    const name = extractPdfName(text, labelText);
+                    if (name) return name;
+                }
+
+                current = current.parentElement;
+            }
+        }
+
+        return null;
+    }
+
+    function extractPdfName(text, labelText) {
+        const normalized = text.replace(/\s+/g, ' ').replace(labelText, ' ').trim();
+        const matches = normalized.match(/[А-Яа-яЁёA-Za-z0-9№_\- ().]+\.pdf/gi);
+
+        if (!matches || matches.length === 0) return null;
+
+        return matches
+            .map(trimPdfFileName)
+            .filter(x => x.length > 4)
+            .sort((a, b) => a.length - b.length)[0];
+    }
+
+    function checkPdfName(block, fileName, fio, errors, warnings, okMessages) {
+        const normalized = normalizeDocumentText(fileName);
+
+        if (block.type === 'power') {
+            checkPowerPdfName(fileName, fio, errors, warnings, okMessages);
+            return;
+        }
+
+        if (block.type === 'cert') {
+            if (isPowerPdfName(normalized) && !isStatementPdfName(normalized)) return;
+
+            checkStatementPdfName(fileName, fio, errors, warnings, okMessages);
+        }
+    }
+
+    function checkPowerPdfName(fileName, fio, errors, warnings, okMessages) {
+        const name = fileName.trim();
+        const normalized = normalizeDocumentText(name);
+
+        if (!/\.pdf$/i.test(name)) errors.push(`Файл «${name}»: должен заканчиваться на .pdf.`);
+        if (/[<>:"\/\\|?*]/.test(name)) warnings.push(`В названии файла есть запрещённые символы: «${name}».`);
+
+        if (!isAcceptedPowerPdfTitle(normalized)) {
+            errors.push(`Файл «${name}»: должно быть «Выписка из приказа Фамилия.pdf».`);
+            return;
+        }
+
+        checkFioInFileName(name, fio, 'Выписка из приказа', errors, warnings, okMessages);
+    }
+
+    function checkStatementPdfName(fileName, fio, errors, warnings, okMessages) {
+        const name = fileName.trim();
+        const normalized = normalizeDocumentText(name);
+
+        if (!/\.pdf$/i.test(name)) errors.push(`Файл «${name}»: должен заканчиваться на .pdf.`);
+        if (/[<>:"\/\\|?*]/.test(name)) warnings.push(`В названии файла есть запрещённые символы: «${name}».`);
+
+        if (normalized.includes('сертефикат')) {
+            errors.push(`Файл «${name}»: ошибка, нужно писать «сертификат».`);
+            return;
+        }
+
+        if (!normalized.includes('заявление на сертификат')) {
+            errors.push(`Файл «${name}»: должно быть «Заявление на сертификат Фамилия.pdf».`);
+            return;
+        }
+
+        checkFioInFileName(name, fio, 'Заявление на сертификат', errors, warnings, okMessages);
+    }
+
+    function checkFioInFileName(fileName, fio, docTitle, errors, warnings, okMessages) {
+        if (!fio || !fio.surname) {
+            warnings.push(`Файл «${fileName}»: не могу проверить ФИО, потому что ФИО ещё не было найдено на предыдущей странице.`);
+            return;
+        }
+
+        const normalizedFile = normalizeDocumentText(fileName);
+        const missing = [];
+
+        if (!normalizedFile.includes(normalizeDocumentText(fio.surname))) {
+            missing.push(fio.surname);
+        }
+
+        if (REQUIRE_FULL_FIO_IN_FILE && fio.name && !normalizedFile.includes(normalizeDocumentText(fio.name))) {
+            missing.push(fio.name);
+        }
+
+        if (REQUIRE_FULL_FIO_IN_FILE && fio.patronymic && !normalizedFile.includes(normalizeDocumentText(fio.patronymic))) {
+            missing.push(fio.patronymic);
+        }
+
+        if (missing.length > 0) {
+            errors.push(
+                `Файл «${fileName}»: в названии не найдена фамилия. ` +
+                `Нужно примерно: «${docTitle} ${fio.surname}.pdf». ` +
+                `Не найдено: ${missing.join(', ')}.`
+            );
+            return;
+        }
+
+        okMessages.push(`Файл «${fileName}»: название и фамилия проверены.`);
+    }
+
+    function extractPdfNamesFromPage() {
+        const matches = getPageText().match(/[А-Яа-яЁёA-Za-z0-9№_\- ().]+\.pdf/gi) || [];
+
+        return unique(
+            matches
+                .map(trimPdfFileName)
+                .filter(x => x.length > 4)
+        );
+    }
+
+    function trimPdfFileName(value) {
+        const text = String(value || '').replace(/\s+/g, ' ').trim();
+        const lower = normalizeDocumentText(text);
+        const starts = [
+            lower.indexOf('выписка из приказа'),
+            lower.indexOf('выписк аиз приказа'),
+            lower.indexOf('выпискаи з приказа'),
+            lower.indexOf('выписка изприказа'),
+            lower.indexOf('выписка с приказа'),
+            lower.indexOf('выписка от приказа'),
+            lower.indexOf('выписка приказа'),
+            lower.indexOf('выпис ка из приказа'),
+            lower.indexOf('заявление на сертификат'),
+            lower.indexOf('заявление на сертефикат')
+        ].filter(index => index >= 0);
+
+        if (starts.length === 0) return text;
+
+        return text.slice(Math.min(...starts)).trim();
+    }
+
+    function isPowerPdfName(normalized) {
+        return (
+            normalized.includes('выписка') ||
+            normalized.includes('приказа') ||
+            normalized.includes('выписк аиз')
+        );
+    }
+
+    function isStatementPdfName(normalized) {
+        return (
+            normalized.startsWith('заявление на сертификат') ||
+            normalized.startsWith('заявление на сертефикат')
+        );
+    }
+
+    function isAcceptedPowerPdfTitle(normalized) {
+        return (
+            normalized.includes('выписка из приказа') ||
+            normalized.includes('выписка с приказа')
+        );
+    }
+
+    function detectPowerTitleMistake(normalized) {
+        return (
+            normalized.includes('выписк аиз приказа') ||
+            normalized.includes('выпискаи з приказа') ||
+            normalized.includes('выписка изприказа') ||
+            normalized.includes('выписка с приказа') ||
+            normalized.includes('выписка от приказа') ||
+            normalized.includes('выписка приказа') ||
+            normalized.includes('выпис ка из приказа')
+        );
+    }
+
+    function findFieldByLabel(labelRegex) {
+        const selector = 'input:not([type="hidden"]), textarea, select, [role="combobox"], [contenteditable="true"]';
+        const fields = Array.from(document.querySelectorAll(selector))
+            .filter(el => isVisible(el) && !el.closest('#data-checker-panel'));
+
+        for (const field of fields) {
+            const candidates = getLabelCandidates(field);
+
+            if (candidates.some(text => labelRegex.test(text))) {
+                return field;
+            }
+        }
+
+        return null;
+    }
+
+    function isDocumentAttachmentField(candidates) {
+        const label = normalizeDocumentText(candidates.join(' '));
+
+        return label.includes('название документа') || label.includes('номер документа');
+    }
+
+    function getNearestDialogText(el) {
+        let current = el;
+
+        for (let i = 0; i < 10; i++) {
+            if (!current) break;
+
+            const text = cleanLabel(current.innerText || current.textContent || '');
+            const normalized = normalizeDocumentText(text);
+
+            if (
+                normalized.includes('прикрепите документ') ||
+                normalized.includes('название документа') ||
+                normalized.includes('заявление на сертификат') ||
+                normalized.includes('полномочия')
+            ) {
+                return text;
+            }
+
+            current = current.parentElement;
+        }
+
+        return '';
+    }
+
+    function rememberFioFromFields(fields, info) {
+        const surname = fields.surname ? fields.surname.value : '';
+        const name = fields.name ? fields.name.value : '';
+        const patronymic = fields.patronymic ? fields.patronymic.value : '';
+
+        if (!surname || !name) return;
+
+        const data = {
+            surname,
+            name,
+            patronymic,
+            savedAt: Date.now()
+        };
+
+        try {
+            localStorage.setItem(FIO_STORAGE_KEY, JSON.stringify(data));
+            info.push(`ФИО сохранено для проверки файлов: ${[surname, name, patronymic].filter(Boolean).join(' ')}`);
+        } catch (e) {}
+    }
+
+    function getSavedFio() {
+        try {
+            const raw = localStorage.getItem(FIO_STORAGE_KEY);
+
+            if (!raw) return null;
+
+            const data = JSON.parse(raw);
+
+            if (!data || !data.surname) return null;
+
+            return {
+                surname: String(data.surname || '').trim(),
+                name: String(data.name || '').trim(),
+                patronymic: String(data.patronymic || '').trim()
+            };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function normalizeDocumentText(value) {
+        return String(value || '')
+            .toLowerCase()
+            .replace(/ё/g, 'е')
+            .replace(/[«»"]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function validateRussianName(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'поле не заполнено';
+        if (/[A-Za-z]/.test(value)) return 'есть английские буквы';
+        if (/\d/.test(value)) return 'не должно быть цифр';
+
+        if (!/^[А-ЯЁ][а-яё-]+$/.test(value)) {
+            return 'должно начинаться с большой буквы и содержать только русские буквы';
+        }
+
+        return null;
+    }
+
+    function validateRussianNameOptional(value) {
+        value = String(value || '').trim();
+
+        if (!value) return null;
+
+        return validateRussianName(value);
+    }
+
+    function validatePassportSeries(value) {
+        const digits = onlyDigits(value);
+
+        if (!digits) return 'серия паспорта не заполнена';
+        if (digits.length !== 4) return 'серия паспорта должна содержать 4 цифры';
+
+        return null;
+    }
+
+    function validatePassportNumber(value) {
+        const digits = onlyDigits(value);
+
+        if (!digits) return 'номер паспорта не заполнен';
+        if (digits.length !== 6) return 'номер паспорта должен содержать 6 цифр';
+
+        return null;
+    }
+
+    function validateDepartmentCode(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'код подразделения не заполнен';
+
+        if (!/^\d{3}-\d{3}$/.test(value)) {
+            return 'код подразделения должен быть в формате 000-000';
+        }
+
+        return null;
+    }
+
+    function validateDate(value, mode) {
+        value = String(value || '').trim();
+
+        if (!value) return 'дата не заполнена';
+
+        const date = parseDate(value);
+
+        if (!date) return 'неверный формат даты. Нужно ДД.ММ.ГГГГ';
+
+        const now = new Date();
+
+        if (date > now) return 'дата не может быть в будущем';
+        if (date.getFullYear() < 1900) return 'слишком старая дата';
+
+        if (mode === 'birth') {
+            const age = getAge(date);
+
+            if (age < 14) return 'возраст меньше 14 лет, проверь дату рождения';
+            if (age > 100) return 'возраст больше 100 лет, проверь дату рождения';
+        }
+
+        return null;
+    }
+
+    function validateBirthPlace(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'место рождения не заполнено';
+        if (/[A-Za-z]/.test(value)) return 'есть английские буквы';
+        if (value.length < 5) return 'слишком короткое значение';
+
+        if (!/^[А-Яа-яЁё0-9\s.,№\-()]+$/.test(value)) {
+            return 'есть лишние символы';
+        }
+
+        return null;
+    }
+
+    function validateRussianText(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'поле не заполнено';
+        if (/[A-Za-z]/.test(value)) return 'есть английские буквы';
+        if (/[<>={}\[\]\\]/.test(value)) return 'есть подозрительные символы';
+        if (!/[А-Яа-яЁё]/.test(value)) return 'должны быть русские буквы';
+
+        return null;
+    }
+
+    function validateRussianTextOptional(value) {
+        value = String(value || '').trim();
+
+        if (!value) return null;
+
+        return validateRussianText(value);
+    }
+
+    function validateCity(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'город не заполнен';
+        if (/[A-Za-z]/.test(value)) return 'есть английские буквы';
+        if (!/[А-Яа-яЁё]/.test(value)) return 'должны быть русские буквы';
+
+        if (!/^[А-Яа-яЁё0-9\s.,№\-()]+$/.test(value)) {
+            return 'есть лишние символы';
+        }
+
+        return null;
+    }
+
+    function validateEmail(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'email не заполнен';
+
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value)) {
+            return 'неверный формат email';
+        }
+
+        return null;
+    }
+
+    function validateInn12(value) {
+        const digits = onlyDigits(value);
+
+        if (!digits) return 'ИНН не заполнен';
+
+        if (digits.length !== 12) {
+            return 'ИНН физического лица должен содержать 12 цифр';
+        }
+
+        if (!checkInn12(digits)) {
+            return 'контрольная сумма ИНН не совпадает';
+        }
+
+        return null;
+    }
+
+    function validateSnils(value) {
+        const digits = onlyDigits(value);
+
+        if (!digits) return 'СНИЛС не заполнен';
+
+        if (digits.length !== 11) {
+            return 'СНИЛС должен содержать 11 цифр';
+        }
+
+        if (!checkSnils(digits)) {
+            return 'контрольное число СНИЛС не совпадает';
+        }
+
+        return null;
+    }
+
+    function validateNotPlaceholder(value) {
+        value = String(value || '').trim();
+
+        if (!value) return 'поле не заполнено';
+
+        const lower = value.toLowerCase();
+
+        if (
+            lower.includes('выберите') ||
+            lower.includes('укажите') ||
+            lower.includes('не выбрано') ||
+            lower.includes('select')
+        ) {
+            return 'значение не выбрано';
+        }
+
+        return null;
+    }
+
+    function parseDate(value) {
+        value = String(value || '').trim();
+
+        let m = value.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+
+        if (m) return makeDate(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+
+        m = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+
+        if (m) return makeDate(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+
+        return null;
+    }
+
+    function makeDate(y, mo, d) {
+        const date = new Date(y, mo, d);
+
+        if (
+            date.getFullYear() === y &&
+            date.getMonth() === mo &&
+            date.getDate() === d
+        ) {
+            return date;
+        }
+
+        return null;
+    }
+
+    function normalizeDateForCompare(value) {
+        value = String(value || '').trim();
+
+        const parsed = parseDate(value);
+
+        if (!parsed) {
+            const digits = onlyDigits(value);
+
+            if (digits.length >= 8) return digits.slice(0, 8);
+
+            return '';
+        }
+
+        const d = String(parsed.getDate()).padStart(2, '0');
+        const m = String(parsed.getMonth() + 1).padStart(2, '0');
+        const y = String(parsed.getFullYear());
+
+        return `${d}${m}${y}`;
+    }
+
+    function getAge(date) {
+        const now = new Date();
+        let age = now.getFullYear() - date.getFullYear();
+        const m = now.getMonth() - date.getMonth();
+
+        if (m < 0 || (m === 0 && now.getDate() < date.getDate())) age--;
+
+        return age;
+    }
+
+    function checkInn12(inn) {
+        const n = inn.split('').map(Number);
+
+        const c11 = (
+            (7*n[0] + 2*n[1] + 4*n[2] + 10*n[3] + 3*n[4] + 5*n[5] +
+             9*n[6] + 4*n[7] + 6*n[8] + 8*n[9]) % 11
+        ) % 10;
+
+        const c12 = (
+            (3*n[0] + 7*n[1] + 2*n[2] + 4*n[3] + 10*n[4] + 3*n[5] +
+             5*n[6] + 9*n[7] + 4*n[8] + 6*n[9] + 8*n[10]) % 11
+        ) % 10;
+
+        return c11 === n[10] && c12 === n[11];
+    }
+
+    function checkSnils(snils) {
+        const nums = snils.split('').map(Number);
+        let sum = 0;
+
+        for (let i = 0; i < 9; i++) sum += nums[i] * (9 - i);
+
+        let control;
+
+        if (sum < 100) {
+            control = sum;
+        } else if (sum === 100 || sum === 101) {
+            control = 0;
+        } else {
+            control = sum % 101;
+            if (control === 100) control = 0;
+        }
+
+        const realControl = Number(snils.slice(9, 11));
+
+        return control === realControl;
+    }
+
+    function onlyDigits(value) {
+        return String(value || '').replace(/\D/g, '');
+    }
+
+    function normalizeCompare(value) {
+        return String(value || '')
+            .toLowerCase()
+            .replace(/ё/g, 'е')
+            .replace(/[«»"]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function isEmptyValue(value) {
+        if (!value) return true;
+
+        const lower = String(value).toLowerCase();
+
+        return lower.includes('укажите') || lower.includes('выберите') || lower.includes('не выбрано');
+    }
+
+    function cleanLabel(value) {
+        return String(value || '')
+            .replace(/\*/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function normalize(value) {
+        return cleanLabel(value).toLowerCase();
+    }
+
+    function getOwnText(el) {
+        return Array.from(el.childNodes)
+            .filter(node => node.nodeType === Node.TEXT_NODE)
+            .map(node => node.textContent.trim())
+            .filter(Boolean)
+            .join(' ');
+    }
+
+    function getNearbyText(el) {
+        const parts = [];
+        let current = el;
+
+        for (let i = 0; i < 6; i++) {
+            if (!current) break;
+
+            const text = cleanLabel(current.innerText || current.textContent || '');
+
+            if (text && text.length < 400) parts.push(text);
+
+            current = current.parentElement;
+        }
+
+        return parts.join(' ');
+    }
+
+    function getPageText() {
+        const clone = document.body.cloneNode(true);
+        const panel = clone.querySelector('#data-checker-panel');
+
+        if (panel) panel.remove();
+
+        return clone.innerText || '';
+    }
+
+    function findButtonLikeByText(text) {
+        const all = Array.from(document.querySelectorAll('button, [role="button"], div, span, label'));
+
+        return all.find(el => {
+            if (!isVisible(el)) return false;
+            if (el.closest('#data-checker-panel')) return false;
+
+            const own = cleanLabel(el.innerText || el.textContent || '');
+            return own === text;
+        });
+    }
+
+    function isSelectedOption(el) {
+        if (!el) return false;
+
+        const ariaPressed = el.getAttribute('aria-pressed');
+        const ariaSelected = el.getAttribute('aria-selected');
+        const ariaChecked = el.getAttribute('aria-checked');
+
+        if (ariaPressed === 'true' || ariaSelected === 'true' || ariaChecked === 'true') return true;
+
+        const input = el.querySelector('input[type="radio"], input[type="checkbox"]');
+
+        if (input && input.checked) return true;
+
+        const className = String(el.className || '').toLowerCase();
+
+        if (
+            className.includes('active') ||
+            className.includes('selected') ||
+            className.includes('checked')
+        ) {
+            return true;
+        }
+
+        const style = window.getComputedStyle(el);
+        const color = style.color || '';
+        const borderColor = style.borderColor || '';
+        const background = style.backgroundColor || '';
+
+        return looksBlue(color) || looksBlue(borderColor) || looksBlue(background);
+    }
+
+    function looksBlue(color) {
+        const nums = parseRgb(color);
+
+        if (!nums) return false;
+
+        const [r, g, b] = nums;
+
+        return b > 140 && g > 70 && r < 140;
+    }
+
+    function looksGray(color) {
+        const nums = parseRgb(color);
+
+        if (!nums) return false;
+
+        const [r, g, b] = nums;
+
+        return Math.abs(r - g) < 25 && Math.abs(g - b) < 25 && r > 120 && r < 245;
+    }
+
+    function parseRgb(color) {
+        const m = String(color).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+
+        if (!m) return null;
+
+        return [Number(m[1]), Number(m[2]), Number(m[3])];
+    }
+
+    function clearMarks() {
+        document.querySelectorAll('.fc-error, .fc-ok, .fc-1c-error').forEach(el => {
+            el.classList.remove('fc-error', 'fc-ok', 'fc-1c-error');
+        });
+    }
+
+    function markElement(el, status) {
+        if (!el) return;
+
+        el.classList.remove('fc-error', 'fc-ok', 'fc-1c-error');
+
+        if (status === 'ok') el.classList.add('fc-ok');
+        if (status === 'error') el.classList.add('fc-error');
+        if (status === '1c-error') el.classList.add('fc-1c-error');
+    }
+
+    function isVisible(el) {
+        if (!el || !(el instanceof Element)) return false;
+
+        const style = window.getComputedStyle(el);
+
+        if (
+            style.display === 'none' ||
+            style.visibility === 'hidden' ||
+            style.opacity === '0'
+        ) {
+            return false;
+        }
+
+        const rect = el.getBoundingClientRect();
+
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    function unique(arr) {
+        return [...new Set(arr.filter(Boolean))];
+    }
+
+    function renderPanel(errors, warnings, okMessages, info) {
+        let panel = document.getElementById('data-checker-panel');
+
+        if (!panel) {
+            panel = document.createElement('div');
+            panel.id = 'data-checker-panel';
+            document.body.appendChild(panel);
+        }
+
+        const uniqueErrors = unique(errors);
+        const uniqueWarnings = unique(warnings);
+        const uniqueOk = unique(okMessages);
+        const uniqueInfo = unique(info);
+
+        let html = `<div class="title">Проверка данных + 1С</div>`;
+
+        if (uniqueErrors.length === 0 && uniqueWarnings.length === 0) {
+            html += `<div class="ok">✓ Ошибок не найдено</div>`;
+        }
+
+        if (uniqueErrors.length > 0) {
+            html += `<div><b>Ошибки:</b></div>`;
+            uniqueErrors.forEach(e => {
+                html += `<div class="bad">• ${escapeHtml(e)}</div>`;
+            });
+        }
+
+        if (uniqueWarnings.length > 0) {
+            html += `<div style="margin-top:8px;"><b>Предупреждения:</b></div>`;
+            uniqueWarnings.forEach(w => {
+                html += `<div class="warn">• ${escapeHtml(w)}</div>`;
+            });
+        }
+
+        if (uniqueOk.length > 0) {
+            html += `<div style="margin-top:8px;"><b>Совпало с 1С:</b></div>`;
+            uniqueOk.forEach(o => {
+                html += `<div class="ok">• ${escapeHtml(o)}</div>`;
+            });
+        }
+
+        if (SHOW_FOUND_FIELDS) {
+            html += `<div style="margin-top:8px;"><b>Найденные данные:</b></div>`;
+
+            if (uniqueInfo.length === 0) {
+                html += `<div class="info">Пока поля не найдены на этой странице.</div>`;
+            } else {
+                uniqueInfo.forEach(f => {
+                    html += `<div class="info">• ${escapeHtml(f)}</div>`;
+                });
+            }
+        }
+
+        panel.innerHTML = html;
+    }
+
+    function escapeHtml(text) {
+        return String(text)
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#039;');
+    }
+
+    function escapeCss(value) {
+        if (window.CSS && window.CSS.escape) return window.CSS.escape(value);
+
+        return String(value).replace(/["\\]/g, '\\$&');
+    }
+
+    function addStyle(css) {
+        const old = document.getElementById('data-checker-style');
+
+        if (old) old.remove();
+
+        const style = document.createElement('style');
+        style.id = 'data-checker-style';
+        style.textContent = css;
+        document.head.appendChild(style);
+    }
+
+    document.addEventListener('submit', function (event) {
+        if (BLOCK_SUBMIT_IF_ERRORS && latestHasErrors) {
+            event.preventDefault();
+            alert('Форма не отправлена. Исправь ошибки, которые показывает проверка.');
+        }
+    }, true);
+
+    setInterval(runCheck, CHECK_INTERVAL);
+    setTimeout(runCheck, 700);
+})();
